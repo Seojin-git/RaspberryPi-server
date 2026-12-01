@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Raspberry Pi 홈 서버</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <span class="pi-dot" aria-hidden="true"></span>
+        <div>
+          <h1>Raspberry Pi 홈 서버</h1>
+          <p class="subtitle" id="device-meta">연결 중...</p>
+        </div>
+      </div>
+      <div class="status-pill" id="connection-badge">
+        <span class="pulse"></span>
+        <span id="connection-text">실시간 모니터링</span>
+      </div>
+    </header>
+
+    <main class="grid-main">
+      <!-- 50자 제한 메모장 섹션 -->
+      <section class="card memo-section" aria-labelledby="memo-heading">
+        <div class="section-header">
+          <h2 id="memo-heading">공유 메모장</h2>
+          <span class="section-tag">최대 50자</span>
+        </div>
+
+        <div class="memo-display-box" id="memo-display-box">
+          <p class="memo-display-text empty" id="memo-display-text">등록된 메모가 없습니다.</p>
+          <span class="memo-updated" id="memo-updated"></span>
+        </div>
+
+        <form id="memo-form" class="memo-form" autocomplete="off">
+          <div class="input-wrapper">
+            <input
+              type="text"
+              id="memo-input"
+              maxlength="50"
+              placeholder="띄워둘 짧은 메모를 입력하세요 (50자 이내)"
+              aria-label="메모 입력 (최대 50자)"
+            />
+            <span class="char-counter" id="char-counter">0 / 50</span>
+          </div>
+          <div class="memo-actions">
+            <button type="submit" class="btn btn-primary" id="save-btn">메모 띄우기</button>
+            <button type="button" class="btn btn-ghost" id="clear-btn">비우기</button>
+          </div>
+        </form>
+        <p class="memo-feedback" id="memo-feedback" role="status" aria-live="polite"></p>
+      </section>
+
+      <!-- 하드웨어 사용량 섹션 -->
+      <section class="card hw-section" aria-labelledby="hw-heading">
+        <div class="section-header">
+          <h2 id="hw-heading">하드웨어 사용량</h2>
+          <span class="timestamp" id="hw-timestamp">--:--:--</span>
+        </div>
+
+        <div class="stats-grid">
+          <!-- CPU 사용률 -->
+          <div class="stat-item">
+            <div class="stat-top">
+              <span class="stat-label">CPU 사용률</span>
+              <span class="stat-value" id="cpu-percent">--%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-bar" id="cpu-bar" style="width: 0%"></div>
+            </div>
+            <p class="stat-detail" id="cpu-detail">코어 확인 중...</p>
+          </div>
+
+          <!-- CPU 온도 -->
+          <div class="stat-item">
+            <div class="stat-top">
+              <span class="stat-label">CPU 온도</span>
+              <span class="stat-value" id="temp-value">--°C</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-bar" id="temp-bar" style="width: 0%"></div>
+            </div>
+            <p class="stat-detail" id="temp-detail">센서 확인 중...</p>
+          </div>
+
+          <!-- 메모리 사용량 -->
+          <div class="stat-item">
+            <div class="stat-top">
+              <span class="stat-label">메모리 (RAM)</span>
+              <span class="stat-value" id="mem-percent">--%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-bar" id="mem-bar" style="width: 0%"></div>
+            </div>
+            <p class="stat-detail" id="mem-detail">-- / --</p>
+          </div>
+
+          <!-- 디스크 사용량 -->
+          <div class="stat-item">
+            <div class="stat-top">
+              <span class="stat-label">저장공간 (/)</span>
+              <span class="stat-value" id="disk-percent">--%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-bar" id="disk-bar" style="width: 0%"></div>
+            </div>
+            <p class="stat-detail" id="disk-detail">-- / --</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
