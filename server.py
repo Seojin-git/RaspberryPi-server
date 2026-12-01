@@ -20,12 +20,66 @@ import sys
 import threading
 import time
 from typing import Any
+import unicodedata
+from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = BASE_DIR / "data"
 MEMO_FILE = DATA_DIR / "memo.json"
 MAX_MEMO_LENGTH = 50
+MAX_REQUEST_BYTES = 4096
+
+BIDI_CONTROL_CHARS = frozenset(
+    {
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+    }
+)
+
+CSP_POLICY = (
+    "default-src 'none'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "connect-src 'self'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+def sanitize_log_text(text: str) -> str:
+    """Escape ASCII/C1 control characters to prevent log/terminal escape injection."""
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or (0x7F <= code <= 0x9F):
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def contains_forbidden_chars(text: str) -> bool:
+    """Return True if text contains disallowed control, surrogate, or BiDi spoofing characters."""
+    for ch in text:
+        if ch in BIDI_CONTROL_CHARS:
+            return True
+        if ch in ("\n", "\t"):
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cs"):
+            return True
+    return False
 
 
 class CpuMonitor:
@@ -86,7 +140,10 @@ class MemoStore:
     def __init__(self, file_path: Path = MEMO_FILE) -> None:
         self._file_path = file_path
         self._lock = threading.Lock()
-        self._file_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_data_dir()
+
+    def _ensure_data_dir(self) -> None:
+        self._file_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def get(self) -> dict[str, Any]:
         with self._lock:
@@ -96,6 +153,8 @@ class MemoStore:
         if not isinstance(text, str):
             raise ValueError("메모 텍스트 형식이 올바르지 않습니다.")
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        if contains_forbidden_chars(normalized):
+            raise ValueError("메모에 허용되지 않는 제어 문자가 포함되어 있습니다.")
         if len(normalized) > MAX_MEMO_LENGTH:
             raise ValueError(f"메모는 {MAX_MEMO_LENGTH}자 이내로만 입력할 수 있습니다. (현재 {len(normalized)}자)")
 
@@ -106,9 +165,10 @@ class MemoStore:
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S") if normalized else None,
         }
         with self._lock:
-            self._file_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_data_dir()
             tmp_path = self._file_path.with_suffix(".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, self._file_path)
         return payload
@@ -149,7 +209,6 @@ def read_cpu_temp() -> float | None:
     if vcgencmd:
         try:
             out = subprocess.check_output([vcgencmd, "measure_temp"], text=True, timeout=1.5).strip()
-            # e.g. temp=45.2'C
             if "temp=" in out:
                 val = out.split("temp=", 1)[1].split("'", 1)[0]
                 return round(float(val), 1)
@@ -204,7 +263,9 @@ def read_memory_stats() -> dict[str, Any]:
                     v_clean = v.strip().rstrip(".")
                     if v_clean.isdigit():
                         pages[k.strip()] = int(v_clean)
-            free_like = (pages.get("Pages free", 0) + pages.get("Pages inactive", 0) + pages.get("Pages speculative", 0)) * page_size
+            free_like = (
+                pages.get("Pages free", 0) + pages.get("Pages inactive", 0) + pages.get("Pages speculative", 0)
+            ) * page_size
             available = min(total, free_like)
             used = max(0, total - available)
             percent = round((used / total) * 100.0, 1) if total > 0 else 0.0
@@ -242,7 +303,6 @@ def read_uptime_seconds() -> int | None:
     if sys.platform == "darwin":
         try:
             out = subprocess.check_output(["sysctl", "-n", "kern.boottime"], text=True, timeout=1.5)
-            # e.g. { sec = 1733000000, usec = 0 }
             if "sec =" in out:
                 sec_str = out.split("sec =", 1)[1].split(",", 1)[0].strip()
                 return max(0, int(time.time()) - int(sec_str))
@@ -284,16 +344,36 @@ def collect_hardware_stats(cpu_monitor: CpuMonitor) -> dict[str, Any]:
     }
 
 
-def create_handler(cpu_monitor: CpuMonitor, memo_store: MemoStore) -> type[BaseHTTPRequestHandler]:
+def create_handler(
+    cpu_monitor: CpuMonitor,
+    memo_store: MemoStore,
+    static_dir: Path = STATIC_DIR,
+) -> type[BaseHTTPRequestHandler]:
+    static_root = static_dir.resolve()
+
     class HomeServerHandler(BaseHTTPRequestHandler):
+        # Socket timeout (seconds) to mitigate Slowloris / hanging connections
+        timeout = 5
+
         def log_message(self, fmt: str, *args: Any) -> None:
-            # Keep logs concise and clean
-            sys.stdout.write(f"[{self.log_date_time_string()}] {self.address_string()} {fmt % args}\n")
+            safe_msg = sanitize_log_text(fmt % args)
+            safe_addr = sanitize_log_text(self.address_string())
+            sys.stdout.write(f"[{self.log_date_time_string()}] {safe_addr} {safe_msg}\n")
             sys.stdout.flush()
+
+        def _send_security_headers(self) -> None:
+            self.send_header("Content-Security-Policy", CSP_POLICY)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
 
         def _send_json(self, payload: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
+            self._send_security_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -303,7 +383,7 @@ def create_handler(cpu_monitor: CpuMonitor, memo_store: MemoStore) -> type[BaseH
         def _serve_file(self, file_path: Path) -> None:
             try:
                 resolved = file_path.resolve()
-                if not str(resolved).startswith(str(STATIC_DIR.resolve())) or not resolved.is_file():
+                if not resolved.is_relative_to(static_root) or not resolved.is_file():
                     self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
                     return
                 content = resolved.read_bytes()
@@ -312,6 +392,7 @@ def create_handler(cpu_monitor: CpuMonitor, memo_store: MemoStore) -> type[BaseH
                 if content_type.startswith("text/") or content_type in ("application/javascript", "application/json"):
                     content_type += "; charset=utf-8"
                 self.send_response(HTTPStatus.OK)
+                self._send_security_headers()
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(content)))
                 self.send_header("Cache-Control", "no-cache")
@@ -320,8 +401,32 @@ def create_handler(cpu_monitor: CpuMonitor, memo_store: MemoStore) -> type[BaseH
             except OSError:
                 self._send_json({"error": "Internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
+        def _validate_csrf(self) -> tuple[bool, HTTPStatus, str]:
+            content_type = self.headers.get("Content-Type", "")
+            media_type = content_type.split(";", 1)[0].strip().lower()
+            if media_type != "application/json":
+                return False, HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type은 application/json이어야 합니다."
+
+            sec_fetch_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+                return False, HTTPStatus.FORBIDDEN, "교차 출처(Cross-Site) 요청은 허용되지 않습니다."
+
+            origin = self.headers.get("Origin", "").strip()
+            if origin:
+                parsed_origin = urlparse(origin)
+                host = self.headers.get("Host", "").strip().lower()
+                if not parsed_origin.netloc or not host or parsed_origin.netloc.lower() != host:
+                    return False, HTTPStatus.FORBIDDEN, "유효하지 않은 Origin 요청입니다."
+
+            return True, HTTPStatus.OK, ""
+
         def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
+            raw_path = self.path.split("?", 1)[0]
+            path = unquote(raw_path)
+            if "\x00" in path:
+                self._send_json({"error": "Bad request"}, HTTPStatus.BAD_REQUEST)
+                return
+
             if path == "/api/stats":
                 self._send_json(
                     {
@@ -334,30 +439,55 @@ def create_handler(cpu_monitor: CpuMonitor, memo_store: MemoStore) -> type[BaseH
                 self._send_json(memo_store.get())
                 return
             if path in ("/", "/index.html"):
-                self._serve_file(STATIC_DIR / "index.html")
+                self._serve_file(static_root / "index.html")
                 return
             if path.startswith("/static/"):
                 rel_path = path[len("/static/") :]
-                self._serve_file(STATIC_DIR / rel_path)
+                self._serve_file(static_root / rel_path)
                 return
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
-            path = self.path.split("?", 1)[0]
+            raw_path = self.path.split("?", 1)[0]
+            path = unquote(raw_path)
             if path != "/api/memo":
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
                 return
 
-            try:
-                content_length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                content_length = 0
+            ok, err_status, err_msg = self._validate_csrf()
+            if not ok:
+                self._send_json({"error": err_msg}, err_status)
+                return
 
-            if content_length > 4096:
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json({"error": "Content-Length 헤더가 필요합니다."}, HTTPStatus.LENGTH_REQUIRED)
+                return
+
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                self._send_json({"error": "Content-Length 헤더가 필요합니다."}, HTTPStatus.LENGTH_REQUIRED)
+                return
+
+            try:
+                content_length = int(raw_len)
+            except ValueError:
+                self._send_json({"error": "유효하지 않은 Content-Length입니다."}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if content_length < 0:
+                self._send_json({"error": "유효하지 않은 Content-Length입니다."}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if content_length > MAX_REQUEST_BYTES:
                 self._send_json({"error": "요청 크기가 너무 큽니다."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                 return
 
-            raw_body = self.rfile.read(content_length)
+            try:
+                raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+            except (TimeoutError, OSError):
+                self._send_json({"error": "요청 본문 읽기 시간이 초과되었습니다."}, HTTPStatus.REQUEST_TIMEOUT)
+                return
+
             try:
                 body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
             except (UnicodeDecodeError, json.JSONDecodeError):
